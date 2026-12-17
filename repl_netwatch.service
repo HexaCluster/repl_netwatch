@@ -1,0 +1,21 @@
+# /etc/systemd/system/repl_netwatch.service
+# Monitoring of the PostgreSQL replication link to the other node.
+# Set --peer to the IP of the OTHER node (and optionally --pg-conn), then:
+#   systemctl daemon-reload && systemctl enable --now repl_netwatch
+[Unit]
+Description=PostgreSQL replication link monitoring (repl_netwatch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# root: required to identify the walsender/walreceiver and read /proc/<pid>/stack
+User=root
+ExecStart=/usr/local/bin/repl_netwatch.pl --peer 192.0.2.20 --log /var/log/repl_netwatch.log --pg-conn "host=/var/run/postgresql user=probe dbname=postgres"
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
