@@ -13,6 +13,9 @@
 #                 DSACK, zero window, Recv-Q/Send-Q, bytes received/read;
 #   - ping      : IP reachability of the peer (tells "path down" apart from
 #                 "stream alone blocked");
+#   - ethtool -S: receive drops of the local NIC carrying the stream (e.g.
+#                 vmxnet3 "pkts rx OOB"), per queue: packets dropped before
+#                 they reach the kernel are invisible to ss and sar;
 #   - psql      : (optional) PostgreSQL view: age of the last replication
 #                 message, sessions waiting on SyncRep, unsent/unwritten WAL.
 #
@@ -26,7 +29,7 @@ use Getopt::Long qw(:config no_ignore_case bundling);
 use POSIX qw(strftime);
 use Time::HiRes qw(time sleep);
 
-my $VERSION = '1.4';
+my $VERSION = '1.5';
 
 #------------------------------------------------------------------------------
 # Options
@@ -55,6 +58,9 @@ my %o = (
 	'syncrep-warn'=> 1,      # s of observed SyncRep wait / stalled write_lsn -> DEGRADED (lower bound: >= 1 interval)
 	'syncrep-crit'=> 5,      # s of observed SyncRep wait / stalled write_lsn -> OUTAGE
 	'no-ping'     => 0,
+	iface         => '',     # NIC to watch (default: interface of the route to the peer)
+	'no-nic'      => 0,      # disable the NIC drop check
+	'nic-drop-warn'=> 50,    # NIC receive drops in one sample -> DEGRADED
 	foreground    => 0,      # also copy log lines to standard output
 );
 
@@ -63,7 +69,8 @@ GetOptions(\%o,
 	'summary=i', 'silence-warn=f', 'silence-crit=f', 'backoff-warn=i', 'backoff-crit=i',
 	'retrans-warn=i', 'retrans-window=i',
 	'rtt-warn=f', 'ping-crit=i', 'recvq-samples=i', 'clear=i', 'detail-secs=i',
-	'repeat-secs=i', 'pg-conn=s', 'syncrep-warn=f', 'syncrep-crit=f', 'no-ping', 'foreground|f', 'help|h', 'version|V',
+	'repeat-secs=i', 'pg-conn=s', 'syncrep-warn=f', 'syncrep-crit=f', 'no-ping',
+	'iface=s', 'no-nic', 'nic-drop-warn=i', 'foreground|f', 'help|h', 'version|V',
 ) or usage(1);
 usage(0) if $o{help};
 if ($o{version}) { print "repl_netwatch.pl v$VERSION\n"; exit 0; }
@@ -77,6 +84,15 @@ usage(1, "--silence-warn must be < --silence-crit") if $o{'silence-warn'} >= $o{
 # process when a new connection shows up.
 my $SS_CMD   = $ENV{REPL_NETWATCH_SS}   || "ss -tinoeH state established dst $o{peer}";
 my $PING_CMD = $ENV{REPL_NETWATCH_PING} || "ping -n -q -c 1 -W 1 $o{peer}";
+# NIC carrying the replication stream: interface of the route to the peer
+my $IFACE = $o{iface};
+if (!$IFACE && !$o{'no-nic'}) {
+	my $r = `ip -o route get $o{peer} 2>/dev/null`;
+	($IFACE) = $r =~ /\bdev\s+(\S+)/;
+}
+usage(1, "--iface: invalid interface name") if $IFACE && $IFACE !~ /^[\w.\-:@]+$/;
+my $ETHTOOL_CMD = $ENV{REPL_NETWATCH_ETHTOOL} || 'ethtool -S %s';
+my $nic_on = 0;   # NIC drop check active (set at startup)
 
 my @LEVEL = ('OK', 'DEGRADED', 'OUTAGE');
 
@@ -236,6 +252,70 @@ sub do_ping
 }
 
 #------------------------------------------------------------------------------
+# Collection: receive drops of the local NIC (ethtool -S)
+#------------------------------------------------------------------------------
+# Counters are driver specific. vmxnet3 exposes per-queue sections
+# ("Rx Queue#: N") with "pkts rx OOB" (dropped by the hypervisor because the
+# receive ring had no free buffer), "drv dropped rx total" and "rx buf alloc
+# fail". For other drivers, any receive counter named like a drop/discard/miss/
+# no-buffer/fifo counter is summed. Returns { total, q => { queue => value } }
+# or undef when the command fails or no known counter exists.
+sub nic_read
+{
+	return undef if !$IFACE;
+	my $cmd = sprintf($ETHTOOL_CMD, $IFACE);
+	my @out = `$cmd 2>/dev/null`;
+	return undef if $? != 0;
+	my ($sect, $found, %q) = ('', 0);
+	my $total = 0;
+	foreach my $l (@out) {
+		if ($l =~ /^\s*(Rx|Tx)\s+Queue#:\s*(\d+)/i) { $sect = lc($1) . $2; next; }
+		next if $l !~ /^\s*([^:]+?):\s*(\d+)\s*$/;
+		my ($name, $val) = ($1, $2);
+		my $is_drop;
+		if ($sect =~ /^rx(\d+)$/) {
+			$is_drop = ($name =~ /\bOOB\b|drv dropped rx total|rx buf alloc fail/i);
+		} elsif ($sect eq '') {
+			$is_drop = ($name =~ /rx/i && $name !~ /tx/i
+				&& $name =~ /drop|discard|miss|no_?buf|out_of_buffer|\boob\b|fifo/i);
+		}
+		next if !$is_drop;
+		$found++;
+		$total += $val;
+		my $qn = ($sect =~ /^rx(\d+)$/) ? $1 : ($name =~ /(?:queue|q)_?(\d+)/i ? $1 : 'all');
+		$q{$qn} += $val;
+	}
+	return undef if !$found;
+	return { total => $total, q => \%q };
+}
+
+# Delta of the NIC drop counters since the previous sample
+my $nic_prev;
+sub nic_delta
+{
+	my $cur = nic_read() or return undef;
+	my $d = { total => 0, q => {}, abs => $cur->{total} };
+	if ($nic_prev) {
+		$d->{total} = $cur->{total} - $nic_prev->{total};
+		$d->{total} = 0 if $d->{total} < 0;   # counters reset (driver reload)
+		foreach my $qn (keys %{ $cur->{q} }) {
+			my $v = $cur->{q}{$qn} - ($nic_prev->{q}{$qn} // 0);
+			$d->{q}{$qn} = $v if $v > 0;
+		}
+	}
+	$nic_prev = $cur;
+	return $d;
+}
+
+sub fmt_queues
+{
+	my ($q, $max) = @_;
+	my @k = sort { $q->{$b} <=> $q->{$a} } grep { $q->{$_} > 0 } keys %$q;
+	splice(@k, $max) if $max && @k > $max;
+	return join(',', map { ($_ eq 'all' ? 'all' : "q$_") . ":+$q->{$_}" } @k);
+}
+
+#------------------------------------------------------------------------------
 # Collection: system-wide TCP retransmissions (/proc/net/snmp)
 #------------------------------------------------------------------------------
 sub sys_retrans
@@ -302,7 +382,7 @@ my $ping_fail_seq = 0;
 
 sub evaluate
 {
-	my ($flows, $ping_ok, $ping_rtt, $pg) = @_;
+	my ($flows, $ping_ok, $ping_rtt, $pg, $nic) = @_;
 	my ($level, @why) = (0);
 	my $raise = sub { my ($l, $m) = @_; $level = $l if $l > $level; push(@why, $m); };
 
@@ -350,9 +430,16 @@ sub evaluate
 		push(@$hist, [ time, $f->{retrans_tot}, $f->{dsack} ]);
 		shift(@$hist) while @$hist > 1 && $hist->[0][0] < time - $o{'retrans-window'};
 		my $real = ($hist->[-1][1] - $hist->[0][1]) - ($hist->[-1][2] - $hist->[0][2]);
+		# start of the window: incident baseline, so that the losses that led to the
+		# alert are counted in the END line
+		$f->{win_base} = [ $hist->[0][1], $hist->[0][2] ];
 		$f->{retrans_real} = $real > 0 ? $real : 0;
-		$raise->(1, "stream $k: $f->{retrans_real} real retransmissions (excluding DSACK) over $o{'retrans-window'}s")
-			if $f->{retrans_real} >= $o{'retrans-warn'};
+		# Alert only while new real losses appear in the current sample: a single
+		# burst must not keep the incident open for the whole window.
+		$f->{new_real} = $f->{retrans_delta} - $f->{dsack_delta};
+		$f->{new_real} = 0 if $f->{new_real} < 0;
+		$raise->(1, "stream $k: +$f->{new_real} real retransmissions in this sample ($f->{retrans_real} over $o{'retrans-window'}s, excluding DSACK)")
+			if $f->{retrans_real} >= $o{'retrans-warn'} && $f->{new_real} > 0;
 		# NB: the smoothed TCP rtt (ss) is inflated by delayed ACKs: measured but not used to alert.
 		$raise->(1, "stream $k: peer TCP window full (probes x$f->{persist}): remote process no longer reading?")
 			if $f->{persist} >= 2;
@@ -369,6 +456,11 @@ sub evaluate
 			# stuck longer than silence-crit: same effect as an outage for COMMITs
 			$raise->(($h->[1] * $o{interval} >= $o{'silence-crit'}) ? 2 : 1, "stream $k: nothing read by the local process for $h->[1] samples while $f->{recvq} bytes are waiting in Recv-Q");
 		}
+	}
+
+	# Local NIC receive drops (packets lost before reaching the kernel)
+	if ($nic && $nic->{total} >= $o{'nic-drop-warn'}) {
+		$raise->(1, "NIC $IFACE: +$nic->{total} receive drops in this sample (" . fmt_queues($nic->{q}, 4) . ")");
 	}
 
 	# PostgreSQL
@@ -427,7 +519,7 @@ sub pg_syncrep_eval
 # Plain-language diagnosis built from the clues of the sample
 sub diagnosis
 {
-	my ($level, $flows, $ping_ok, $pg) = @_;
+	my ($level, $flows, $ping_ok, $pg, $nic) = @_;
 	return 'data received but not read: local PostgreSQL process stuck?'
 		if grep { $_->{proc_stuck} } @$flows;
 	return 'peer acknowledges but no longer reads (zero window): remote PostgreSQL process stuck?'
@@ -435,6 +527,9 @@ sub diagnosis
 	# Blockage seen by PostgreSQL while the TCP stream is healthy
 	return "$pg->{diag}; network healthy"
 		if $pg && $pg->{diag}
+		&& !grep { $_->{backoff} >= $o{'backoff-warn'} || ($_->{silence} // 0) >= $o{'silence-warn'} } @$flows;
+	return "packets dropped by the local NIC before reaching the kernel (receive buffers exhausted: vCPU scheduling latency, IRQ placement, ring size?)"
+		if $nic && $nic->{total} >= $o{'nic-drop-warn'}
 		&& !grep { $_->{backoff} >= $o{'backoff-warn'} || ($_->{silence} // 0) >= $o{'silence-warn'} } @$flows;
 	return '' if $level < 2;
 	return 'IP path to the peer is down (ping KO and stream blocked)'
@@ -446,9 +541,10 @@ sub diagnosis
 
 sub metrics_line
 {
-	my ($flows, $ping_ok, $ping_rtt, $pg) = @_;
+	my ($flows, $ping_ok, $ping_rtt, $pg, $nic) = @_;
 	my @p;
 	push(@p, defined $ping_ok ? ($ping_ok ? sprintf('ping=%.2fms', $ping_rtt // 0) : 'ping=KO') : ());
+	push(@p, "nic_rx_drops=+$nic->{total}" . ($nic->{total} ? '(' . fmt_queues($nic->{q}, 4) . ')' : '')) if $nic;
 	foreach my $f (@$flows) {
 		push(@p, sprintf('[%s %s silence=%.1fs unacked=%d backoff=%d persist=%d retrans=%d/%d(+%d dsack+%d real_window=%d) rto=%d rtt=%.2f recvq=%d sendq=%d]',
 			$f->{side}, $f->{key}, $f->{silence} // 0, $f->{unacked}, $f->{backoff}, $f->{persist},
@@ -494,7 +590,7 @@ my %sum;  # statistics of the summary period
 sub sum_reset
 {
 	%sum = (start => time, n => 0, rtt_n => 0, rtt_sum => 0, rtt_min => undef, rtt_max => 0,
-		ping_n => 0, ping_lost => 0, retrans => 0, dsack => 0, silence_max => 0, incidents => 0,
+		ping_n => 0, ping_lost => 0, retrans => 0, dsack => 0, real => 0, nic => 0, nicq => {}, silence_max => 0, incidents => 0,
 		reconnect => 0, sys_retrans0 => sys_retrans(), degraded_s => 0, cut_s => 0);
 }
 
@@ -503,10 +599,11 @@ sub sum_line
 	my $nflows = shift;
 	my $sr = sys_retrans();
 	my $sysd = (defined $sr && defined $sum{sys_retrans0}) ? $sr - $sum{sys_retrans0} : '?';
-	logmsg('SUMMARY', sprintf('%ds: samples=%d tcp_rtt_ms min/avg/max=%s ping_lost=%d/%d stream_retrans=%d(of_which_dsack=%d) system_retrans=%s max_silence=%.1fs incidents=%d reconnections=%d degraded_time=%ds outage_time=%ds streams=%d',
+	my $nic = $nic_on ? sprintf(' nic_rx_drops=%d%s', $sum{nic}, $sum{nic} ? '(' . fmt_queues($sum{nicq}, 4) . ')' : '') : '';
+	logmsg('SUMMARY', sprintf('%ds: samples=%d tcp_rtt_ms min/avg/max=%s ping_lost=%d/%d stream_retrans=%d dsack=%d real_retrans=%d system_retrans=%s%s max_silence=%.1fs incidents=%d reconnections=%d degraded_time=%ds outage_time=%ds streams=%d',
 		time - $sum{start}, $sum{n},
 		$sum{rtt_n} ? sprintf('%.2f/%.2f/%.2f', $sum{rtt_min}, $sum{rtt_sum} / $sum{rtt_n}, $sum{rtt_max}) : '-',
-		$sum{ping_lost}, $sum{ping_n}, $sum{retrans}, $sum{dsack}, $sysd, $sum{silence_max},
+		$sum{ping_lost}, $sum{ping_n}, $sum{retrans}, $sum{dsack}, $sum{real}, $sysd, $nic, $sum{silence_max},
 		$sum{incidents}, $sum{reconnect}, $sum{degraded_s}, $sum{cut_s}, $nflows));
 	sum_reset();
 }
@@ -517,12 +614,24 @@ $SIG{TERM} = $SIG{INT} = sub { $running = 0; };
 $SIG{HUP}  = sub { close($LOG); log_open(); };
 
 log_open();
-logmsg('START', sprintf('repl_netwatch v%s peer=%s port=%d interval=%ss thresholds: silence=%s/%ss backoff=%d/%d retrans=%d/%ds rtt=%sms ping=%d pg=%s',
+logmsg('START', sprintf('repl_netwatch v%s peer=%s port=%d interval=%ss thresholds: silence=%s/%ss backoff=%d/%d retrans=%d/%ds rtt=%sms ping=%d pg=%s nic=%s',
 	$VERSION, $o{peer}, $o{port}, $o{interval}, $o{'silence-warn'}, $o{'silence-crit'},
-	$o{'backoff-warn'}, $o{'backoff-crit'}, $o{'retrans-warn'}, $o{'retrans-window'}, $o{'rtt-warn'}, $o{'ping-crit'}, $o{'pg-conn'} ? 'yes' : 'no'));
+	$o{'backoff-warn'}, $o{'backoff-crit'}, $o{'retrans-warn'}, $o{'retrans-window'}, $o{'rtt-warn'}, $o{'ping-crit'}, $o{'pg-conn'} ? 'yes' : 'no',
+	$o{'no-nic'} ? 'no' : ($IFACE ? "$IFACE/$o{'nic-drop-warn'}" : 'unknown')));
+if (!$o{'no-nic'}) {
+	if (!$IFACE) {
+		logmsg('NIC', "cannot find the interface of the route to $o{peer}; NIC check disabled (use --iface)");
+	} elsif (my $n = nic_delta()) {
+		$nic_on = 1;
+		logmsg('NIC', "watching receive drops of $IFACE (current total $n->{abs})");
+	} else {
+		logmsg('NIC', "no usable receive drop counter for $IFACE (ethtool -S failed or driver not supported); NIC check disabled");
+	}
+}
 sum_reset();
 
 my ($inc_level, $inc_start, $inc_max, $inc_last_log, $inc_ok_seq, %inc_flows, $inc_reconn, $inc_silence_max) = (0);
+my (%inc_base, $inc_nic);   # retrans/dsack baseline per stream and NIC drops since the incident start
 my $first = 1;
 my $ss_err_logged = 0;
 
@@ -531,6 +640,7 @@ while ($running) {
 	my $fl = collect_flows();
 	my ($ping_ok, $ping_rtt) = do_ping();
 	my $pg = pg_check();
+	my $nic = $nic_on ? nic_delta() : undef;
 	# Stop requested during collection: the child commands (ss, ping, psql) may
 	# have been killed by the same signal; the sample is unreliable, ignore it.
 	last if !$running;
@@ -543,7 +653,7 @@ while ($running) {
 	}
 	$ss_err_logged = 0;
 	my @flows = @$fl;
-	my ($level, $why) = evaluate(\@flows, $ping_ok, $ping_rtt, $pg);
+	my ($level, $why) = evaluate(\@flows, $ping_ok, $ping_rtt, $pg, $nic);
 
 	# Connection changes (closed / new connection = reconnection)
 	my %now = map { $_->{key} => 1 } @flows;
@@ -575,23 +685,32 @@ while ($running) {
 		$sum{rtt_max} = $f->{rtt} if $f->{rtt} > $sum{rtt_max};
 		$sum{retrans} += $f->{retrans_delta} // 0;
 		$sum{dsack}   += $f->{dsack_delta} // 0;
+		$sum{real}    += $f->{new_real} // 0;
 		$sum{silence_max} = $f->{silence} if $f->{silence} > $sum{silence_max};
 	}
 	if (defined $ping_ok) { $sum{ping_n}++; $sum{ping_lost}++ if !$ping_ok; }
+	if ($nic) {
+		$sum{nic} += $nic->{total};
+		$sum{nicq}{$_} += $nic->{q}{$_} foreach keys %{ $nic->{q} };
+		$inc_nic += $nic->{total} if $inc_level;
+	}
 	$sum{degraded_s} += $o{interval} if $level == 1;
 	$sum{cut_s}      += $o{interval} if $level == 2;
 
 	# Incident handling
-	my $metrics = metrics_line(\@flows, $ping_ok, $ping_rtt, $pg);
+	my $metrics = metrics_line(\@flows, $ping_ok, $ping_rtt, $pg, $nic);
 	if ($level > 0) {
 		$inc_ok_seq = 0;
-		my $diag = diagnosis($level, \@flows, $ping_ok, $pg);
+		my $diag = diagnosis($level, \@flows, $ping_ok, $pg, $nic);
 		if (!$inc_level) {
 			($inc_start, $inc_max, $inc_last_log, $inc_reconn, $inc_silence_max) = ($t0, $level, $t0, 0, 0);
+			%inc_base = map { $_->{key} => $_->{win_base} } grep { $_->{win_base} } @flows;
+			$inc_nic = $nic ? $nic->{total} : 0;
 			$sum{incidents}++;
 			logmsg($LEVEL[$level], 'incident START: ' . join('; ', @$why) . ($diag ? " => $diag" : '') . " | $metrics");
 			snapshot(\@flows);
-		} elsif ($level > $inc_level) {
+		} elsif ($level > $inc_max) {
+			# escalation only above the highest level already reached in this incident
 			$inc_last_log = $t0;
 			logmsg($LEVEL[$level], sprintf('ESCALATION (+%.0fs): ', $t0 - $inc_start) . join('; ', @$why) . ($diag ? " => $diag" : '') . " | $metrics");
 			snapshot(\@flows);
@@ -605,8 +724,17 @@ while ($running) {
 	} elsif ($inc_level) {
 		$inc_ok_seq++;
 		if ($inc_ok_seq >= $o{clear}) {
-			logmsg('END', sprintf('incident closed: duration=%.0fs max_level=%s max_silence=%.1fs reconnection=%s | %s',
-				$t0 - $inc_start, $LEVEL[$inc_max], $inc_silence_max, $inc_reconn ? 'yes' : 'no', $metrics));
+			# real retransmissions since the start of the retransmission window that
+			# preceded the incident, for streams still present
+			my $lost = 0;
+			foreach my $f (@flows) {
+				my $b = $inc_base{$f->{key}} or next;
+				my $r = ($f->{retrans_tot} - $b->[0]) - ($f->{dsack} - $b->[1]);
+				$lost += $r if $r > 0;
+			}
+			logmsg('END', sprintf('incident closed: duration=%.0fs max_level=%s max_silence=%.1fs reconnection=%s real_retrans=%d%s | %s',
+				$t0 - $inc_start, $LEVEL[$inc_max], $inc_silence_max, $inc_reconn ? 'yes' : 'no', $lost,
+				$nic_on ? " nic_rx_drops=$inc_nic" : '', $metrics));
 			$inc_level = 0;
 		}
 	}
@@ -645,7 +773,8 @@ the IP path to it; log outages and degradations.
                           adapt to wal_receiver_status_interval (10 s by default)
       --backoff-warn N    consecutive RTO expirations without ACK -> DEGRADED (default: 2)
       --backoff-crit N    consecutive RTO expirations without ACK -> OUTAGE (default: 3)
-      --retrans-warn N    real retransmissions (retrans - DSACK) over the window -> DEGRADED (default: 20)
+      --retrans-warn N    real retransmissions (retrans - DSACK) over the window -> DEGRADED, while
+                          new ones keep appearing (default: 20)
       --retrans-window S  sliding window used to count retransmissions (default: 60)
       --rtt-warn MS       ping rtt above which a degradation is reported (default: 5)
       --ping-crit N       consecutive lost pings -> OUTAGE (default: 3)
@@ -658,10 +787,15 @@ the IP path to it; log outages and degradations.
                           write_lsn stalled for S s with WAL pending -> DEGRADED (default: 1)
       --syncrep-crit S    same measure -> OUTAGE (default: 5)   [both options require --pg-conn]
       --no-ping           disable ping
+      --iface NAME        NIC to watch for receive drops (default: interface of the route to the peer)
+      --nic-drop-warn N   NIC receive drops in one sample -> DEGRADED (default: 50)
+      --no-nic            disable the NIC receive drop check
   -f, --foreground        also copy the log to standard output
   -V, --version / -h, --help
 
 Run as root (or postgres) to identify the walsender/walreceiver processes.
+The NIC check needs ethtool and a driver exposing receive drop counters
+(validated with vmxnet3).
 EOF
 	exit $rc;
 }

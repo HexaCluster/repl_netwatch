@@ -1,0 +1,45 @@
+2026-12-18 v1.5
+
+New features:
+
+  - Watch receive drops of the local NIC carrying the replication
+    stream with "ethtool -S", per queue. Packets dropped before they
+    reach the kernel (for example vmxnet3 "pkts rx OOB" when the guest
+    has not refilled its receive ring in time) are invisible to ss and
+    sar. The interface is found from the route to the peer
+    ("ip route get") or set with --iface. A sample with at least
+    --nic-drop-warn drops (default 50) raises DEGRADED with a per-queue
+    breakdown and a dedicated diagnosis. --no-nic disables the check,
+    and it is disabled automatically when no known counter exists
+    (loopback, unsupported driver). The vmxnet3 parser counts
+    "pkts rx OOB", "drv dropped rx total" and "rx buf alloc fail" in
+    the Rx queue sections and ignores the Tx counters and the err/fcs
+    sub-counters. Other drivers fall back to a generic match on receive
+    drop/discard/miss/no-buffer/fifo counters.
+  - The [END] line now reports the real retransmissions (excluding
+    DSACK) since the start of the window that led to the alert, and the
+    NIC receive drops during the incident.
+  - The hourly summary reports stream_retrans, dsack and real_retrans
+    separately, plus nic_rx_drops with the top queues. This replaces
+    the misleading "of_which_dsack" field, which could exceed the
+    retransmission count.
+  - New environment variable REPL_NETWATCH_ETHTOOL to replace the
+    ethtool command for testing.
+
+Changes:
+
+  - A burst of real retransmissions no longer keeps the incident open
+    for the whole 60 s window. The alert is raised only while new real
+    losses appear in the current sample, so a single burst now gives a
+    short incident (5 s instead of 62 s in tests).
+
+  - ESCALATION is now logged only when the level goes above the highest
+    level already reached in the incident. A level dropping for one
+    sample and rising again no longer produces a second escalation.
+
+  - README updated for the new options (--iface, --nic-drop-warn,
+    --no-nic), detection rules, log fields, overhead, tests, known
+    limitations and a changelog section.
+
+2026-12-17 Initial commit
+

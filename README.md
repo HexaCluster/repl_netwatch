@@ -34,17 +34,19 @@ until `wal_sender_timeout` fired.
 - [Known limitations](#known-limitations)
 - [Authors](#authors)
 - [License](#license)
+
 ---
 
 ## How it works
 
 One instance runs on **each node**, with the IP address of **the other node**
-(`--peer`). Every 2 seconds (default), it combines three views of the same link:
+(`--peer`). Every 2 seconds (default), it combines four views of the same link:
 
 | Source | What is measured | Purpose |
 |---|---|---|
 | `ss -tinoe` on the TCP stream to the peer (port 5432) | Peer silence, retransmission timeout (RTO) expirations, retransmissions and DSACK duplicates, peer TCP window, Recv-Q / Send-Q, bytes received and read | See the actual TCP state of the replication stream |
 | `ping` to the peer | IP reachability, rtt | Tell a **path outage** apart from a **single blocked stream** |
+| `ethtool -S` on the local NIC carrying the stream | Receive drops per queue (e.g. vmxnet3 `pkts rx OOB`) | See packets dropped **before** they reach the kernel, invisible to `ss` and `sar` |
 | `psql` (optional, `--pg-conn`) | Age of the last replication message, sessions waiting on `SyncRep`, unsent / unwritten WAL, stalled `write_lsn` | Measure the impact on PostgreSQL and locate the blockage |
 
 The script automatically identifies the **walsender** (primary side) and the
@@ -59,6 +61,7 @@ The script automatically identifies the **walsender** (primary side) and the
   (`perl-Getopt-Long` and `perl-Time-HiRes` packages on RHEL)
 - `ss` (`iproute` / `iproute2` package)
 - `ping` (`iputils` package)
+- `ethtool` and `ip` (`ethtool` and `iproute` packages), for the NIC check
 - `psql`, only if `--pg-conn` is used
 - PostgreSQL 12 or later for the PostgreSQL check (`reply_time`);
   `reserved_connections` requires PostgreSQL 16
@@ -151,10 +154,11 @@ Each sample is classified **OK**, **DEGRADED** or **OUTAGE**:
 |---|---|---|
 | Peer silence: time since the last packet received from the peer on the stream | ≥ 12 s | ≥ 20 s |
 | Consecutive RTO expirations without ACK (≥ 200 ms each; the *tail loss probe* is not counted) | ≥ 2 | ≥ 3 |
-| Real retransmissions: retransmissions minus DSACK duplicates, over a 60 s sliding window | ≥ 20 | — |
+| Real retransmissions: retransmissions minus DSACK duplicates, over a 60 s sliding window, **while new ones keep appearing** | ≥ 20 | — |
 | Peer TCP window full: the peer acknowledges but no longer reads | ≥ 2 probes | — |
 | Stuck local reader: data in Recv-Q and nothing read by the process (`bytes_received − Recv-Q` unchanged) | 3 samples | duration ≥ 20 s |
 | Ping | 1 loss or rtt > 5 ms | 3 consecutive losses |
+| Local NIC receive drops in one sample (all queues) | ≥ 50 | — |
 | No replication connection | yes | — |
 | PG: age of the last replication message | ≥ 12 s | ≥ 20 s |
 | PG (primary): session waiting on `SyncRep`, seen over several samples in the same transaction | ≥ 1 s | ≥ 5 s |
@@ -170,7 +174,16 @@ Notes:
 - **Retransmissions.** A few isolated retransmissions are normal on a LAN: the
   *tail loss probe* sometimes resends a segment while the peer delays its ACK.
   The peer then reports the duplicate through DSACK, and these useless resends
-  are excluded from the count.
+  are excluded from the count. The incident only stays open while new real
+  losses appear, so a single burst gives a short incident; the `[END]` line
+  reports the total number of real retransmissions, including those of the
+  window that led to the alert.
+- **NIC receive drops.** On a virtual NIC, packets are dropped by the hypervisor
+  when the guest has not refilled its receive ring in time (vCPU not scheduled,
+  IRQ placement, ring size). These drops never reach the guest kernel: `sar` and
+  `ss` do not see them, only the driver counters do. They concern all traffic of
+  the NIC, not only the replication stream; the per-queue breakdown helps tell
+  which queue (and which CPU) is affected.
 - **`SyncRep` wait.** It is measured by successive observations of the same
   session (same pid, same `xact_start`), not with `query_start`. A long
   autocommit statement that waits only a few milliseconds for the standby
@@ -189,6 +202,7 @@ sample:
 | Replication stream blocked while the peer answers ping (stream-specific outage: stateful device, LACP/teaming hash, …) | Silent stream or RTO expiring, ping OK |
 | IP path to the peer is down | Stream blocked and ping KO |
 | Data received but not read: local PostgreSQL process stuck? | Recv-Q not empty, nothing read by the process |
+| Packets dropped by the local NIC before reaching the kernel (receive buffers exhausted: vCPU scheduling latency, IRQ placement, ring size?) | NIC receive drops ≥ threshold, TCP stream not silent |
 | Peer acknowledges but no longer reads (zero window): remote PostgreSQL process stuck? | Peer TCP window at zero (`timer:(persist…)`) |
 | WAL flushed but not sent by the walsender (walsender asleep: lost wakeup, fixed in PostgreSQL 16.16?); network healthy | `unsent > 0`, TCP stream healthy |
 | WAL sent but not yet written/acknowledged by the standby (walreceiver busy, slow `fdatasync`?); network healthy | `unwritten > 0`, TCP stream healthy |
@@ -202,16 +216,18 @@ sample:
 | Tag | Content |
 |---|---|
 | `[START]` / `[STOP]` | Version, peer, interval, thresholds; clean stop |
+| `[NIC]` | At startup: NIC watched, or why the NIC check is disabled |
 | `[STREAM]` | Connection present at startup, **new connection** (reconnection), **connection closed** |
 | `[DEGRADED]` / `[OUTAGE]` | `incident START`, `ESCALATION`, `ongoing (+Ns)`, with reasons, diagnosis and metrics |
 | `[SNAP]` | At the start and escalation of an incident: raw `ss` output, pid, command line, `wchan`, kernel stack, process state of the walsender/walreceiver |
-| `[END]` | Incident closed after 3 OK samples: duration, max level, max silence, reconnection yes/no |
-| `[SUMMARY]` | Every hour: samples, TCP rtt min/avg/max, lost pings, stream retransmissions (including DSACK), system retransmissions, max silence, incidents, reconnections, time spent DEGRADED and in OUTAGE |
+| `[END]` | Incident closed after 3 OK samples: duration, max level, max silence, reconnection yes/no, real retransmissions, NIC receive drops |
+| `[SUMMARY]` | Every hour: samples, TCP rtt min/avg/max, lost pings, stream retransmissions, DSACK duplicates and real retransmissions, system retransmissions, NIC receive drops (top queues), max silence, incidents, reconnections, time spent DEGRADED and in OUTAGE |
 | `[ERROR]` | `ss` failure (the sample is ignored, no false alert) |
 
 ### Metrics shown in an incident line
 
 ```
+ping=0.21ms nic_rx_drops=+320(q5:+300,q0:+20)
 [server 192.0.2.10:5432>192.0.2.20:50066 silence=0.0s unacked=1 backoff=0 persist=0
  retrans=0/1234(+0 dsack+0 real_window=0) rto=201 rtt=0.15 recvq=0 sendq=548]
 pg=primary:age=0.0s:syncrep=0:obs=0.0s:unsent=0:unwritten=0:write_stalled=0.0s
@@ -219,6 +235,7 @@ pg=primary:age=0.0s:syncrep=0:obs=0.0s:unsent=0:unwritten=0:write_stalled=0.0s
 
 | Field | Meaning |
 |---|---|
+| `nic_rx_drops=+N(qX:+n,…)` | NIC receive drops since the previous sample, with the busiest queues |
 | `server` / `client` | Socket side: server = walsender (primary), client = walreceiver (standby) |
 | `silence` | Seconds since the last packet received from the peer on this stream |
 | `unacked` | Segments sent and not yet acknowledged |
@@ -246,7 +263,25 @@ Illustrative excerpt, shortened:
 [OUTAGE]   ongoing (+12s): stream … silent for 13.0s; …
 [STREAM]   connection closed …
 [STREAM]   new connection server … (postgres: walsender …)
-[END]      incident closed: duration=64s max_level=OUTAGE max_silence=60.1s reconnection=yes | …
+[END]      incident closed: duration=64s max_level=OUTAGE max_silence=60.1s reconnection=yes real_retrans=12 | …
+```
+
+### Sample incident (loss burst)
+
+Illustrative excerpt, shortened:
+
+```
+[DEGRADED] incident START: stream …: +215 real retransmissions in this sample (216 over 60s,
+           excluding DSACK) | …
+[END]      incident closed: duration=6s max_level=DEGRADED max_silence=0.0s reconnection=no
+           real_retrans=216 nic_rx_drops=0 | …
+```
+
+On the receiving node, the matching NIC drops show up at the same time:
+
+```
+[DEGRADED] incident START: NIC eth1: +320 receive drops in this sample (q5:+300,q0:+20)
+           => packets dropped by the local NIC before reaching the kernel (…) | …
 ```
 
 ### Volume
@@ -281,11 +316,15 @@ Illustrative excerpt, shortened:
 | `--pg-conn CONN` | empty | Enables the PostgreSQL check through `psql` |
 | `--syncrep-warn S` / `--syncrep-crit S` | 1 / 5 | `SyncRep` wait and stalled `write_lsn` (requires `--pg-conn`) |
 | `--no-ping` | — | Disables ping (ICMP filtered) |
+| `--iface NAME` | route to the peer | NIC watched for receive drops |
+| `--nic-drop-warn N` | 50 | NIC receive drops in one sample → DEGRADED |
+| `--no-nic` | — | Disables the NIC check |
 | `-f`, `--foreground` | — | Also copy the log to standard output |
 | `-V`, `--version` / `-h`, `--help` | — | Version / help |
 
-Environment variables, for testing: `REPL_NETWATCH_SS` and `REPL_NETWATCH_PING`
-replace the `ss` and `ping` commands used by the script.
+Environment variables, for testing: `REPL_NETWATCH_SS`, `REPL_NETWATCH_PING` and
+`REPL_NETWATCH_ETHTOOL` (a format with `%s` for the interface) replace the `ss`,
+`ping` and `ethtool -S` commands used by the script.
 
 ---
 
@@ -301,6 +340,7 @@ replace the `ss` and `ping` commands used by the script.
   `connect_timeout=2s` and `statement_timeout=2s`. These connections show up in
   the PostgreSQL log if `log_connections` is on.
 - **Ping.** One ICMP packet per sample.
+- **NIC check.** One `ethtool -S` call per sample (driver ioctl, a few ms).
 
 ---
 
@@ -348,6 +388,8 @@ simulated streams. Faults were injected with `iptables` (drops, random loss) and
 | walreceiver frozen | `SyncRep` wait and stalled `write_lsn` detected in 2 s, OUTAGE at 5 s, blockage located (`unwritten > 0`) |
 | Frozen reader (SIGSTOP) | Detected in 4 s, `state: T` in the snapshot |
 | 10 % data loss | DEGRADED after 9 s |
+| Loss burst (50 % for 3 s) | DEGRADED for 5 s (instead of 62 s in 1.4), `real_retrans=41` in the `[END]` line |
+| NIC receive drops (simulated vmxnet3 `ethtool -S` output, 8 queues) | +320 drops detected with per-queue breakdown; +10 below threshold only counted in the summary; Tx and `err`/`fcs` sub-counters ignored |
 | 0.5 % loss; slow but alive reader; long autocommit statements; 3,000 processes | No false alert |
 | Log rotation; Ctrl-C sent to the whole process group | OK |
 
@@ -361,6 +403,12 @@ simulated streams. Faults were injected with `iptables` (drops, random loss) and
   "stream alone blocked" is lost.
 - **Peer TCP window full.** This case has only been verified on loopback, not on
   a real LAN.
+- **NIC counters are driver specific.** The parser is validated on the vmxnet3
+  format; for other drivers a generic heuristic sums receive counters named like
+  drop/discard/miss/no-buffer/fifo, which may double count if a driver exposes
+  both totals and per-queue values. Use `--no-nic` or tune `--nic-drop-warn` if
+  needed. The NIC check is disabled automatically when no known counter exists
+  (e.g. on loopback).
 - **One peer, IPv4 only.**
 - **Resolution limited by the interval.** A blockage shorter than the sampling
   interval is only seen if it overlaps a sample.
@@ -374,5 +422,3 @@ simulated streams. Faults were injected with `iptables` (drops, random loss) and
 repl_netwatch is free software distributed under the PostgreSQL Licence.
 
 Copyright (c) 2026, HexaCluster Corp.
-
-
